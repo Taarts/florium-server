@@ -98,7 +98,20 @@ router.get("/:email", optionalAuth, async (req, res, next) => {
 
     const u = req.user;
     const fullAccess = Boolean(u) && (u.role === "owner" || (u.role === "teacher" && await canAccessStudent(u, email)));
-    if (fullAccess) return res.json({ student, passes: allPasses, bookings });
+    if (fullAccess) {
+      // Guests this student paid for (the class came off their pass): "Guest (First_Last)"
+      const guestBookings = await Booking.find({ guestOf: email, date: { $gte: oneMonthAgo.toISOString().slice(0, 10) } })
+        .sort({ createdAt: -1 }).limit(20).lean();
+      const all = [
+        ...bookings,
+        ...guestBookings.map(b => ({
+          ...b,
+          classTitle: b.workshopTitle || classMap[b.classId] || null,
+          guestLabel: `Guest (${String(b.studentName).trim().split(/\s+/).join("_")})`,
+        })),
+      ].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+      return res.json({ student, passes: allPasses, bookings: all });
+    }
 
     // Public callers (My Bookings, booking modal): no contact details, payment ids or notes.
     const strip = (o) => Object.fromEntries(

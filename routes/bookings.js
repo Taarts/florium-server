@@ -225,6 +225,89 @@ router.post("/admin-add", staffAuth, async (req, res) => {
   }
 });
 
+// ── POST /api/bookings/admin-add-guest ────────────────────
+// A student's guest, added at check-in. The class comes off the host's class pass (the one
+// given, else the valid one expiring soonest). The booking is the guest's own (their name and
+// email, so the first-class follow-up reaches them), marked attended, no confirmation email.
+// Cancelling it gives the class back to the host's pass.
+router.post("/admin-add-guest", staffAuth, async (req, res) => {
+  try {
+    const { guestName, guestEmail, hostEmail, passCode, classId, date } = req.body;
+    if (!(await canAccessClass(req.user, classId)))
+      return res.status(403).json({ error: "That class isn't one of yours." });
+    if (!guestName || !guestEmail || !hostEmail || !classId || !date)
+      return res.status(400).json({ error: "Missing required fields." });
+    const gEmail = String(guestEmail).toLowerCase().trim();
+    const hEmail = String(hostEmail).toLowerCase().trim();
+    const gName  = String(guestName).trim().replace(/\s+/g, " ");
+    if (gEmail === hEmail)
+      return res.status(400).json({ error: "The guest needs their own email address." });
+    if (await isClassCancelled(classId, date))
+      return res.status(409).json({ error: "This class is cancelled on that date." });
+
+    const emailCheck = await validateEmail(gEmail);
+    if (!emailCheck.valid) return res.status(400).json({ error: emailCheck.reason });
+
+    const host = await Student.findOne({ email: hEmail }, "name").lean();
+    if (!host) return res.status(404).json({ error: `No student with email ${hEmail}.` });
+
+    let pass;
+    if (passCode) {
+      pass = await Pass.findOne({ code: String(passCode).toUpperCase().trim() });
+      if (!pass || pass.studentEmail !== hEmail)
+        return res.status(404).json({ error: `Pass ${passCode} isn't one of ${hEmail}'s passes.` });
+    } else {
+      const expiry = p => (p.expiresAt ? p.expiresAt.getTime() : Number.MAX_SAFE_INTEGER);
+      const passes = await Pass.find({ studentEmail: hEmail, active: true, classesTotal: { $ne: null } });
+      pass = passes
+        .filter(p => !p.code.startsWith("PRIV-") && p.isValid().valid)
+        .sort((a, b) => expiry(a) - expiry(b))[0];
+      if (!pass) return res.status(409).json({ error: `${host.name || hEmail} has no class pass with a class left.` });
+    }
+    if (pass.code.startsWith("PRIV-") || pass.classesTotal == null)
+      return res.status(400).json({ error: "A guest can only come off a class pass, not a private pass or membership." });
+    const usable = pass.isValid();
+    if (!usable.valid) return res.status(409).json({ error: `Pass ${pass.code}: ${usable.reason}` });
+
+    await Student.findOneAndUpdate(
+      { email: gEmail },
+      { $setOnInsert: { name: gName, email: gEmail } },
+      { upsert: true }
+    );
+
+    const consumed = await Pass.consume(pass._id, 1);
+    if (!consumed) return res.status(409).json({ error: `Pass ${pass.code} has no classes remaining.` });
+
+    const booking = new Booking({
+      studentName:  gName,
+      studentEmail: gEmail,
+      classId,
+      date,
+      paymentType:  pass.type,
+      passId:       pass._id,
+      guestOf:      hEmail,
+      guestOfName:  host.name || null,
+      status:       "confirmed",
+      checkedIn:    true,
+      checkedInAt:  new Date(),
+    });
+    try {
+      await booking.save();
+    } catch (e) {
+      await Pass.release(pass._id, 1);
+      throw e;
+    }
+
+    res.json({ success: true, booking, passCode: pass.code,
+      classesRemaining: consumed.classesTotal - consumed.classesUsed });
+  } catch (err) {
+    if (err.code === 11000)
+      return res.status(409).json({ error: "This guest already has a confirmed booking for this class on this date." });
+    console.error("admin-add-guest error:", err);
+    res.status(500).json({ error: "Failed to add guest." });
+  }
+});
+
 // ── POST /api/bookings/workshop ───────────────────────────
 // Price comes from the Workshop record (never from the browser), and the Stripe
 // payment must have succeeded, be recent, cover that price and not be reused.
@@ -637,7 +720,8 @@ router.patch("/:id/cancel", adminAuth, async (req, res, next) => {
       });
     }
 
-    sendCancellationEmail({ email: booking.studentEmail, name: booking.studentName, classId: booking.classId, date: booking.date, creditCode });
+    if (!booking.guestOf)
+      sendCancellationEmail({ email: booking.studentEmail, name: booking.studentName, classId: booking.classId, date: booking.date, creditCode });
 
     res.json({ success: true, booking, creditCode });
     spotOpened(booking.classId, booking.date);

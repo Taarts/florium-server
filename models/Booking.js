@@ -39,6 +39,9 @@ const bookingSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    // Guest brought by a student: the class came off the host's pass (passId); null = not a guest
+    guestOf:     { type: String, lowercase: true, trim: true, default: null }, // host's email
+    guestOfName: { type: String, trim: true, default: null },
     status: {
       type: String,
       enum: ["confirmed", "cancelled", "no-show"],
