@@ -524,6 +524,8 @@ router.post("/teacher", staffAuth, async (req, res, next) => {
       return res.status(409).json({ error: "This class has been cancelled and can no longer be booked." });
 
     const freeCls = await Class.findOne({ id: classId }).lean();
+    if (freeCls?.isHybrid && !["studio", "online"].includes(attendance))
+      return res.status(400).json({ error: "Please choose In the studio or Online (Zoom) for this class." });
     if (freeCls && /therap/i.test(freeCls.title || ""))
       return res.status(403).json({ error: "Therapy classes aren't included in free teacher access." });
 
@@ -592,6 +594,12 @@ router.post("/", async (req, res, next) => {
     const studentEmail = email.toLowerCase().trim();
     // Hybrid classes: online attendees don't take a studio space
     const att = (cls.isHybrid ? (attendance === "online" ? "online" : "studio") : null);
+    const attChosen = ["studio", "online"].includes(attendance);
+    if (cls.isHybrid && !attChosen && paymentType !== "waitlist") {
+      // Drop-ins have already paid, so book them in the studio rather than refuse
+      if (paymentType !== "dropin") return res.status(400).json({ error: "Please choose In the studio or Online (Zoom) for this class." });
+      console.warn(`⚠ ${classId} ${date}: hybrid drop-in with no studio/online choice, booked as studio (${studentEmail})`);
+    }
 
     const studentUpdate = { name };
     if (phone && phone.trim()) studentUpdate.phone = phone.trim();
