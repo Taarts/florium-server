@@ -10,6 +10,7 @@
 //   no reply → offer expires: removed from the list, email, next person offered
 //   books the class any other way → removed from the list
 const crypto   = require("crypto");
+const { checkMembershipBooking } = require("./membershipRules");
 const Booking  = require("../models/Booking");
 const Class    = require("../models/Class");
 const Pass     = require("../models/Pass");
@@ -45,7 +46,7 @@ const offerLink = (cls, token, action) =>
 // excludeEmail: a person's own held spot doesn't count against them.
 async function takenCount(classId, date, excludeEmail = null) {
   const [booked, held] = await Promise.all([
-    Booking.countDocuments({ classId, date, status: "confirmed" }),
+    Booking.countDocuments({ classId, date, status: "confirmed", attendance: { $ne: "online" } }),
     Waitlist.countDocuments({
       classId, date, status: "offered", holdUntil: { $gt: new Date() },
       ...(excludeEmail ? { studentEmail: { $ne: lower(excludeEmail) } } : {}),
@@ -167,8 +168,7 @@ async function usablePass(email, date) {
   const rank = { memberUnl: 0, member2x: 1, pass4: 2, pass8: 2, dropin: 3 };
   ok.sort((a, b) => (rank[a.type] - rank[b.type]) || ((a.expiresAt || Infinity) - (b.expiresAt || Infinity)));
   for (const p of ok) {
-    if (p.type === "memberUnl" &&
-        await Booking.exists({ studentEmail: email, date, status: { $ne: "cancelled" } })) continue; // one class a day
+    if (!(await checkMembershipBooking(p, date)).ok) continue; // weekly cap, paid-through date, one a day
     return p;
   }
   return null;

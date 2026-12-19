@@ -19,6 +19,16 @@ const ZOOM_LINK = process.env.ZOOM_LINK;
 
 const { passReminderHtml } = require('./emails/passReminder');
 const { welcomeEmailHtml } = require('./emails/welcomeEmail');
+const { firstClassFollowUp } = require('./emails/firstClassFollowUp');
+
+// Personal welcome a couple of days after a student's first class (services/firstClassFollowUp.js). Throws on failure.
+async function sendFirstClassFollowUpEmail({ email, name, studio, classTitle, teacher, date, hostName }) {
+  const m = firstClassFollowUp({ studio, name, classTitle, teacher, date, hostName });
+  await brevoClient.transactionalEmails.sendTransacEmail({
+    sender: m.sender, to: [{ email, name }], replyTo: m.replyTo,
+    subject: m.subject, htmlContent: m.html, textContent: m.text,
+  });
+}
 
 async function sendPassReminderEmail({ studentEmail, studentName, passType, classesRemaining, expiresAt }) {
   const html = passReminderHtml({ studentName, passType, classesRemaining, expiresAt });
@@ -179,8 +189,10 @@ function classDetailRows(cls, formattedDate, extraRows = "") {
 }
  
 // ── Booking confirmation ───────────────────────────────────
-async function sendBookingConfirmation({ name, email, classId, date, paymentType, classesRemaining, bookingId, cls: clsOverride }) {
+async function sendBookingConfirmation({ name, email, classId, date, paymentType, classesRemaining, bookingId, cls: clsOverride, attendance = null }) {
 let cls = clsOverride ?? await resolveClass(classId);
+  // Hybrid class, joining online: send the online version (Zoom button, no studio address)
+  if (cls && attendance === "online") cls = { ...cls, venue: "venue_online", venueName: null, isHybrid: false, hybrid: false };
   if (cls) cls = { ...cls, isOnline: Boolean(cls.isOnline || cls.venue === "venue_online") };
   if (cls && cls.venueName) cls = { ...cls, venue: cls.venueName };
   if (cls && !cls.venueName && cls.venue && cls.venue !== "venue_online") {
@@ -533,7 +545,9 @@ const MEMBERSHIP_PRICES = {
 };
 
 function membershipDetailsTable(pass) {
-  const allowance = pass.classesTotal === null
+  const allowance = pass.type === "member2x"
+    ? "2 classes / week (Sunday–Saturday)"
+    : pass.classesTotal === null
     ? "Unlimited"
     : `${pass.classesTotal} classes / month`;
   const renewalLine = pass.currentPeriodEnd
@@ -565,7 +579,7 @@ function membershipDetailsTable(pass) {
         </td>
       </tr>
       <tr style="border-top:1px solid ${s.colorBorderLight};">
-        <td style="padding:10px 20px; color:${s.colorTextMuted}; font-size:13px;">This month's classes</td>
+        <td style="padding:10px 20px; color:${s.colorTextMuted}; font-size:13px;">Classes</td>
         <td style="padding:10px 20px; font-size:14px; color:${s.colorTextDark};">${allowance}</td>
       </tr>
       ${renewalLine}
@@ -582,8 +596,9 @@ async function sendMembershipPurchaseEmail({ name, email, pass }) {
   const bodyHtml = `
     <p style="margin:0 0 24px; font-size:15px; color:${s.colorTextBody}; line-height:1.6;">
       Welcome, ${firstName} — your membership is active. Use the member code below
-      whenever you book a class. You'll receive a fresh ${pass.classesTotal === null ? "unlimited" : pass.classesTotal + "-class"} allowance each month
-      while your membership is active.
+      whenever you book a class. ${pass.type === "member2x"
+        ? "Your membership covers 2 classes each week (Sunday–Saturday); unused classes don't carry over to the next week."
+        : "Your membership covers unlimited classes (one per day) while it's active."}
     </p>
     ${membershipDetailsTable(pass)}
     <p style="margin:0 0 16px; font-size:14px; color:${s.colorTextBody}; line-height:1.6;">
@@ -621,8 +636,8 @@ async function sendMembershipRenewalEmail({ name, email, pass }) {
   const firstName = (name || "").split(" ")[0] || "there";
   const bodyHtml = `
     <p style="margin:0 0 24px; font-size:15px; color:${s.colorTextBody}; line-height:1.6;">
-      Hi ${firstName} — your membership has renewed for another month and your class
-      allowance is fresh. No action needed.
+      Hi ${firstName} — your membership has renewed for another month, so you can book
+      classes through your next renewal date. No action needed.
     </p>
     ${membershipDetailsTable(pass)}
     <p style="margin:0 0 24px; font-size:13px; color:${s.colorTextMuted}; line-height:1.6;">
@@ -716,6 +731,41 @@ async function sendAdminBookingAlert({ adminEmail, studentName, studentEmail, cl
     await brevoClient.transactionalEmails.sendTransacEmail({ sender: { name: FROM_NAME, email: FROM_EMAIL }, to: [{ email: adminEmail }], subject: `New booking — ${studentName} · ${classTitle} · ${dateStr}`, htmlContent: html });
   } catch (err) {
     console.error("✗ Admin booking alert failed:", err.message);
+  }
+}
+
+// Owner/teacher alert for every workshop purchase (sent regardless of digest mode)
+async function sendAdminWorkshopAlert({ to, studentName, studentEmail, workshopTitle, sessions, totalPrice }) {
+  const e = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const row = (label, value, shaded) => `
+      <tr style="${shaded ? `background:${s.colorBgPage}; ` : ""}border-top:1px solid ${s.colorBorderLight};">
+        <td style="padding:10px 16px; color:${s.colorTextMuted}; font-size:13px; width:38%;">${label}</td>
+        <td style="padding:10px 16px; font-size:14px; color:${s.colorTextDark};">${value}</td>
+      </tr>`;
+  const sessionList = sessions.map(x => `${e(formatDate(x.date))}${x.time ? ` · ${e(x.time)}` : ""}${x.label ? ` — ${e(x.label)}` : ""}`).join("<br>");
+  const amount = Number(totalPrice) > 0 ? `$${Number(totalPrice).toFixed(2)}` : "Free";
+  const bodyHtml = `
+    <table width="100%" cellpadding="0" cellspacing="0"
+      style="border:1px solid ${s.colorBorder}; border-radius:8px; overflow:hidden; margin-bottom:24px;">
+      <tr style="background:${s.colorBgLight};">
+        <td colspan="2" style="padding:12px 20px; font-size:11px; font-weight:600;
+            color:${s.colorPrimary}; letter-spacing:0.1em; text-transform:uppercase;">Workshop Booking</td>
+      </tr>
+      ${row("Student", e(studentName), false)}
+      ${row("Email", e(studentEmail), true)}
+      ${row("Workshop", e(workshopTitle), false)}
+      ${row(sessions.length > 1 ? "Sessions" : "Session", sessionList, true)}
+      ${row("Paid", amount, false)}
+    </table>`;
+  const html = emailShell(bannerHtml("New Workshop Booking", `${e(studentName)} — ${e(workshopTitle)}`), bodyHtml);
+  const first = sessions[0]?.date ? ` · ${formatDate(sessions[0].date)}` : "";
+  for (const email of to) {
+    try {
+      await brevoClient.transactionalEmails.sendTransacEmail({ sender: { name: FROM_NAME, email: FROM_EMAIL }, to: [{ email }], subject: `New workshop booking — ${studentName} · ${workshopTitle}${first} · ${amount}`, htmlContent: html });
+      console.log(`✓ Workshop alert sent to ${email}`);
+    } catch (err) {
+      console.error("✗ Workshop alert failed:", err.message);
+    }
   }
 }
 
@@ -923,8 +973,10 @@ module.exports = {
   sendMembershipCancelledEmail,
   sendAdminBookingAlert,
   sendAdminCancellationAlert,
+  sendAdminWorkshopAlert,
   sendAdminDigest,
   sendWelcomeEmail,
+  sendFirstClassFollowUpEmail,
   sendPassReminderEmail,
   sendGetStartedEmail,
   sendVideoLinkEmail,
@@ -1000,7 +1052,7 @@ module.exports.sendWaitlistExpiredEmail = sendWaitlistExpiredEmail;
 // (no health answers echoed back to an inbox they may share).
 const escForm = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-async function sendFormSubmissionEmails({ formTitle, name, email, rows, submittedAt }) {
+async function sendFormSubmissionEmails({ formTitle, name, email, rows, submittedAt, attachments = [] }) {
   const when = new Date(submittedAt).toLocaleString("en-US", { timeZone: "America/New_York", dateStyle: "medium", timeStyle: "short" });
   const answered = rows.filter((r) => String(r.a).trim());
 
@@ -1022,6 +1074,7 @@ async function sendFormSubmissionEmails({ formTitle, name, email, rows, submitte
       ...(email ? { replyTo: { email, name } } : {}),
       subject: `${formTitle} — ${name}`,
       htmlContent: emailShell(bannerHtml("New form submission", escForm(formTitle)), studioBody),
+      ...(attachments.length ? { attachment: attachments } : {}),
     }),
   ];
 

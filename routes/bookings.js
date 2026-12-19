@@ -14,6 +14,8 @@ const Cancellation      = require("../models/Cancellation");
 const { validateEmail } = require("../utils/validateEmail");
 const { minutesUntil }        = require("../utils/classTime");
 const { verifyDropinPayment } = require("../utils/classPayment");
+const { checkMembershipBooking } = require("../utils/membershipRules");
+const { STUDIOS }             = require("../config/studio");
 const { joinWaitlist, leaveWaitlist, promoteWaitlist, expireOffers, takenCount } = require("../utils/waitlist");
 
 // Booking types a pass can pay for (Booking.paymentType enum minus drop-in/teacher)
@@ -31,6 +33,7 @@ const {
   sendPrivatePassPromptEmail,
   sendAdminBookingAlert,
   sendAdminCancellationAlert,
+  sendAdminWorkshopAlert,
 } = require("../email");
 
 // Returns true if the class start is within 60 minutes
@@ -65,10 +68,34 @@ async function notifyAdminBooking({ studentName, studentEmail, cls, date, paymen
 async function notifyAdminCancellation({ studentName, studentEmail, classId, date, paymentType }) {
   try {
     const settings = await Settings.getSingleton();
-    if (!settings.adminEmail) return;
-    const cls = await Class.findOne({ id: classId });
-    sendAdminCancellationAlert({ adminEmail: settings.adminEmail, studentName, studentEmail, cls: cls?.toObject() || null, date, paymentType });
-  } catch {}
+    if (settings.notificationsEnabled === false || !settings.adminEmails?.length) return;
+    let cls = (await Class.findOne({ id: classId }))?.toObject() || null;
+    if (!cls && String(classId).startsWith("ws_")) {
+      const ws = await require("../models/Workshop").findOne({ id: String(classId).split("__")[0] }, "title").lean();
+      if (ws) cls = { title: `${ws.title} (workshop)` };
+    }
+    for (const adminEmail of settings.adminEmails)
+      sendAdminCancellationAlert({ adminEmail, studentName, studentEmail, cls, date, paymentType });
+  } catch (err) { console.error("✗ notifyAdminCancellation:", err.message); }
+}
+
+// Every workshop purchase alerts the owner(s) and the workshop's teacher
+async function notifyWorkshopBooking({ workshop, studentName, studentEmail, sessions, totalPrice }) {
+  try {
+    const settings = await Settings.getSingleton();
+    if (settings.notificationsEnabled === false) return;
+    const to = [...(settings.adminEmails || [])].map(x => String(x).trim().toLowerCase()).filter(Boolean);
+    const tName = String(workshop.teacher || "").trim();
+    if (tName) {
+      const Teacher = require("../models/Teacher");
+      const esc = v => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const t = await Teacher.findOne({ name: new RegExp(`^\\s*${esc(tName)}\\s*$`, "i"), active: { $ne: false } }, "email").lean();
+      const te = String(t?.email || "").trim().toLowerCase();
+      if (te && !to.includes(te)) to.push(te);
+    }
+    if (!to.length) return console.warn("✗ workshop alert: no adminEmails or teacher email set");
+    await sendAdminWorkshopAlert({ to, studentName, studentEmail, workshopTitle: workshop.title, sessions, totalPrice });
+  } catch (err) { console.error("✗ notifyWorkshopBooking:", err.message); }
 }
 
 
@@ -104,7 +131,7 @@ router.get("/availability", async (req, res, next) => {
     if (!ids.length) return res.json({ taken: {} });
     const [booked, held] = await Promise.all([
       Booking.aggregate([
-        { $match: { classId: { $in: ids }, date: { $gte: from, $lte: to }, status: "confirmed" } },
+        { $match: { classId: { $in: ids }, date: { $gte: from, $lte: to }, status: "confirmed", attendance: { $ne: "online" } } },
         { $group: { _id: { c: "$classId", d: "$date" }, n: { $sum: 1 } } },
       ]),
       Waitlist.aggregate([
@@ -171,6 +198,8 @@ router.post("/admin-add", staffAuth, async (req, res) => {
     }
     if (pass) {
       if (pass.code.startsWith('PRIV-')) return res.status(400).json({ error: 'Private passes cannot be used to book group classes.' });
+      const rule = await checkMembershipBooking(pass, date);
+      if (!rule.ok) return res.status(400).json({ error: rule.error });
       passId = pass._id;
     }
 
@@ -225,6 +254,89 @@ router.post("/admin-add", staffAuth, async (req, res) => {
   }
 });
 
+// ── POST /api/bookings/admin-add-guest ────────────────────
+// A student's guest, added at check-in. The class comes off the host's class pass (the one
+// given, else the valid one expiring soonest). The booking is the guest's own (their name and
+// email, so the first-class follow-up reaches them), marked attended, no confirmation email.
+// Cancelling it gives the class back to the host's pass.
+router.post("/admin-add-guest", staffAuth, async (req, res) => {
+  try {
+    const { guestName, guestEmail, hostEmail, passCode, classId, date } = req.body;
+    if (!(await canAccessClass(req.user, classId)))
+      return res.status(403).json({ error: "That class isn't one of yours." });
+    if (!guestName || !guestEmail || !hostEmail || !classId || !date)
+      return res.status(400).json({ error: "Missing required fields." });
+    const gEmail = String(guestEmail).toLowerCase().trim();
+    const hEmail = String(hostEmail).toLowerCase().trim();
+    const gName  = String(guestName).trim().replace(/\s+/g, " ");
+    if (gEmail === hEmail)
+      return res.status(400).json({ error: "The guest needs their own email address." });
+    if (await isClassCancelled(classId, date))
+      return res.status(409).json({ error: "This class is cancelled on that date." });
+
+    const emailCheck = await validateEmail(gEmail);
+    if (!emailCheck.valid) return res.status(400).json({ error: emailCheck.reason });
+
+    const host = await Student.findOne({ email: hEmail }, "name").lean();
+    if (!host) return res.status(404).json({ error: `No student with email ${hEmail}.` });
+
+    let pass;
+    if (passCode) {
+      pass = await Pass.findOne({ code: String(passCode).toUpperCase().trim() });
+      if (!pass || pass.studentEmail !== hEmail)
+        return res.status(404).json({ error: `Pass ${passCode} isn't one of ${hEmail}'s passes.` });
+    } else {
+      const expiry = p => (p.expiresAt ? p.expiresAt.getTime() : Number.MAX_SAFE_INTEGER);
+      const passes = await Pass.find({ studentEmail: hEmail, active: true, classesTotal: { $ne: null } });
+      pass = passes
+        .filter(p => !p.code.startsWith("PRIV-") && p.isValid().valid)
+        .sort((a, b) => expiry(a) - expiry(b))[0];
+      if (!pass) return res.status(409).json({ error: `${host.name || hEmail} has no class pass with a class left.` });
+    }
+    if (pass.code.startsWith("PRIV-") || pass.classesTotal == null)
+      return res.status(400).json({ error: "A guest can only come off a class pass, not a private pass or membership." });
+    const usable = pass.isValid();
+    if (!usable.valid) return res.status(409).json({ error: `Pass ${pass.code}: ${usable.reason}` });
+
+    await Student.findOneAndUpdate(
+      { email: gEmail },
+      { $setOnInsert: { name: gName, email: gEmail } },
+      { upsert: true }
+    );
+
+    const consumed = await Pass.consume(pass._id, 1);
+    if (!consumed) return res.status(409).json({ error: `Pass ${pass.code} has no classes remaining.` });
+
+    const booking = new Booking({
+      studentName:  gName,
+      studentEmail: gEmail,
+      classId,
+      date,
+      paymentType:  pass.type,
+      passId:       pass._id,
+      guestOf:      hEmail,
+      guestOfName:  host.name || null,
+      status:       "confirmed",
+      checkedIn:    true,
+      checkedInAt:  new Date(),
+    });
+    try {
+      await booking.save();
+    } catch (e) {
+      await Pass.release(pass._id, 1);
+      throw e;
+    }
+
+    res.json({ success: true, booking, passCode: pass.code,
+      classesRemaining: consumed.classesTotal - consumed.classesUsed });
+  } catch (err) {
+    if (err.code === 11000)
+      return res.status(409).json({ error: "This guest already has a confirmed booking for this class on this date." });
+    console.error("admin-add-guest error:", err);
+    res.status(500).json({ error: "Failed to add guest." });
+  }
+});
+
 // ── POST /api/bookings/workshop ───────────────────────────
 // Price comes from the Workshop record (never from the browser), and the Stripe
 // payment must have succeeded, be recent, cover that price and not be reused.
@@ -261,7 +373,10 @@ router.post("/workshop", async (req, res) => {
       return res.status(400).json({ error: "This is sold as a full package only." });
     }
     const sum  = resolved.reduce((n, r) => n + r.price, 0);
-    const full = Number(workshop.pricing && workshop.pricing.fullWorkshop) || 0;
+    const today = new Date().toLocaleDateString("en-CA", { timeZone: process.env.STUDIO_TZ || "America/New_York" });
+    const eb    = Number(workshop.pricing && workshop.pricing.earlyBird) || 0;
+    const ebEnd = (workshop.pricing && workshop.pricing.earlyBirdUntil) || "";
+    const full  = eb > 0 && ebEnd && today <= ebEnd ? eb : (Number(workshop.pricing && workshop.pricing.fullWorkshop) || 0);
     const totalPrice    = isFull && full > 0 ? Math.min(full, sum > 0 ? sum : full) : sum;
     const requiredCents = Math.round(totalPrice * 100);
 
@@ -294,6 +409,9 @@ router.post("/workshop", async (req, res) => {
         paymentType:     paymentType ?? "dropin",
         stripePaymentId: stripePaymentId ?? null,
         workshopTitle:   workshop.title,
+        sessionLabel:    session.label,
+        sessionTime:     session.time,
+        amountPaid:      Math.round((sum > 0 ? totalPrice * session.price / sum : totalPrice / resolved.length) * 100) / 100,
         status:          "confirmed",
       });
       await booking.save();
@@ -301,6 +419,7 @@ router.post("/workshop", async (req, res) => {
     }
     await sendWorkshopConfirmationEmail({ name, email, workshopTitle: workshop.title, sessions: resolved, totalPrice });
     res.json({ success: true, bookings: saved });
+    notifyWorkshopBooking({ workshop, studentName: name, studentEmail: email, sessions: resolved, totalPrice });
   } catch (err) {
     if (err.code === 11000)
       return res.status(409).json({ error: "You already have a booking for one or more of these sessions." });
@@ -362,6 +481,7 @@ router.post("/private", adminAuth, async (req, res) => {
         time,
         duration,
         location,
+        sessionLabel: className,
         paymentType:  pass.type,
         passId:       pass._id,
         status:       "confirmed",
@@ -396,7 +516,7 @@ router.post("/private", adminAuth, async (req, res) => {
 // ── POST /api/bookings/teacher — signed-in teachers book themselves free ──
 router.post("/teacher", staffAuth, async (req, res, next) => {
   try {
-    const { classId, date } = req.body;
+    const { classId, date, attendance } = req.body;
     if (!classId || !date)
       return res.status(400).json({ error: "Missing class or date." });
 
@@ -432,10 +552,11 @@ router.post("/teacher", staffAuth, async (req, res, next) => {
       classId,
       date,
       paymentType:  "teacher",
+      attendance:   freeCls?.isHybrid ? (attendance === "online" ? "online" : "studio") : null,
     });
 
     const classDoc = await Class.findOne({ id: classId });
-    sendBookingConfirmation({ name, email, classId, date, paymentType: "teacher", classesRemaining: null, bookingId: booking._id, cls: classDoc?.toObject() || null });
+    sendBookingConfirmation({ name, email, classId, date, paymentType: "teacher", classesRemaining: null, bookingId: booking._id, cls: classDoc?.toObject() || null, attendance: booking.attendance });
 
     res.status(201).json({ success: true, booking });
 
@@ -453,7 +574,7 @@ router.post("/teacher", staffAuth, async (req, res, next) => {
 //   otherwise  → passId required; the pass decides the booking type
 router.post("/", async (req, res, next) => {
   try {
-    const { name, email, phone, classId, date, passId, stripePaymentId, couponCode } = req.body;
+    const { name, email, phone, classId, date, passId, stripePaymentId, couponCode, studio, attendance } = req.body;
     let { paymentType } = req.body;
 
     if (!name || !email || !classId || !date || !paymentType)
@@ -469,6 +590,8 @@ router.post("/", async (req, res, next) => {
     const cls = await Class.findOne({ id: classId });
     if (!cls) return res.status(404).json({ error: "Class not found." });
     const studentEmail = email.toLowerCase().trim();
+    // Hybrid classes: online attendees don't take a studio space
+    const att = (cls.isHybrid ? (attendance === "online" ? "online" : "studio") : null);
 
     const studentUpdate = { name };
     if (phone && phone.trim()) studentUpdate.phone = phone.trim();
@@ -486,7 +609,7 @@ router.post("/", async (req, res, next) => {
 
     if (cls.cap) await expireOffers({ classId, date });
     // Spots held for the waitlist count as taken, except this student's own held spot
-    const isFull = Boolean(cls.cap) && (await takenCount(classId, date, studentEmail)) >= cls.cap;
+    const isFull = att !== "online" && Boolean(cls.cap) && (await takenCount(classId, date, studentEmail)) >= cls.cap;
 
     let pass = null;
     let coupon = null;
@@ -500,7 +623,9 @@ router.post("/", async (req, res, next) => {
       if (!passId) return res.status(400).json({ error: "Choose a pass to book with, or book as a drop-in." });
       if (isFull) {
         return res.status(409).json({
-          error: cls.waitlistEnabled ? "This class is full. You can join the waitlist instead." : "This class is full.",
+          error: cls.isHybrid
+            ? `The studio is full. You can still book to join online${cls.waitlistEnabled ? ", or join the waitlist" : ""}.`
+            : cls.waitlistEnabled ? "This class is full. You can join the waitlist instead." : "This class is full.",
           full: true, waitlistEnabled: !!cls.waitlistEnabled,
         });
       }
@@ -514,16 +639,8 @@ router.post("/", async (req, res, next) => {
         return res.status(400).json({ error: "This pass can't be used to book classes." });
       paymentType = pass.type; // the pass decides, not the browser
 
-      if (pass.type === "memberUnl") {
-        const existingToday = await Booking.findOne({
-          studentEmail,
-          date,
-          status: { $ne: "cancelled" },
-        });
-        if (existingToday) {
-          return res.status(400).json({ error: "Your Monthly membership allows one class per day. You already have a booking for this date." });
-        }
-      }
+      const rule = await checkMembershipBooking(pass, date);
+      if (!rule.ok) return res.status(400).json({ error: rule.error });
     }
 
     const booking = await Booking.create({
@@ -534,6 +651,8 @@ router.post("/", async (req, res, next) => {
       paymentType,
       passId:          pass ? pass._id : null,
       stripePaymentId: paymentType === "dropin" && !pass ? (stripePaymentId || null) : null,
+      source:          STUDIOS.includes(studio) ? studio : null,
+      attendance:      att,
     });
 
     let classesRemaining = null;
@@ -546,7 +665,25 @@ router.post("/", async (req, res, next) => {
       classesRemaining = consumed.classesRemaining;
     }
 
-    sendBookingConfirmation({ name, email: studentEmail, classId, date, paymentType, classesRemaining, bookingId: booking._id, cls: cls.toObject() });
+    // Paid drop-in: keep a used drop-in pass so the code shows on the student's record
+    if (pass === null && paymentType === "dropin" && stripePaymentId) {
+      try {
+        await Pass.create({
+          code:           "YOGA-" + Math.random().toString(36).slice(2, 6).toUpperCase(),
+          type:           "dropin",
+          studentEmail,
+          classesTotal:   1,
+          classesUsed:    1,
+          expiresAt:      null,
+          active:         false,
+          stripePaymentId,
+          purchaseStatus: "complete",
+          notes:          `Paid drop-in used for ${classId} on ${date} (booking ${booking._id})`,
+        });
+      } catch (e) { console.error("drop-in pass record failed:", e.message); }
+    }
+
+    sendBookingConfirmation({ name, email: studentEmail, classId, date, paymentType, classesRemaining, bookingId: booking._id, cls: cls.toObject(), attendance: att });
 
     if (coupon) {
       const Coupon = require("../models/Coupon");
@@ -637,7 +774,8 @@ router.patch("/:id/cancel", adminAuth, async (req, res, next) => {
       });
     }
 
-    sendCancellationEmail({ email: booking.studentEmail, name: booking.studentName, classId: booking.classId, date: booking.date, creditCode });
+    if (!booking.guestOf)
+      sendCancellationEmail({ email: booking.studentEmail, name: booking.studentName, classId: booking.classId, date: booking.date, creditCode });
 
     res.json({ success: true, booking, creditCode });
     spotOpened(booking.classId, booking.date);
@@ -719,11 +857,18 @@ router.patch("/:id/reschedule", adminAuth, async (req, res, next) => {
     if (clash)
       return res.status(409).json({ error: "Student already has a confirmed booking for that class on that date." });
 
+    if (booking.passId) {
+      const rule = await checkMembershipBooking(await Pass.findById(booking.passId), newDate, { excludeBookingId: booking._id });
+      if (!rule.ok) return res.status(400).json({ error: rule.error });
+    }
+
     const oldClassId = booking.classId;
     const oldDate    = booking.date;
 
     booking.classId = newClassId;
     booking.date    = newDate;
+    const toCls = await Class.findOne({ id: newClassId }).lean();
+    booking.attendance = toCls?.isHybrid ? (booking.attendance === "online" ? "online" : "studio") : null;
     await booking.save();
 
     sendRescheduleEmail({ email: booking.studentEmail, name: booking.studentName, classId: newClassId, date: newDate, oldClassId, oldDate });
@@ -761,8 +906,13 @@ router.patch("/:id/reschedule-student", async (req, res, next) => {
     if (clash)
       return res.status(409).json({ error: "You already have a booking for that class on that date." });
 
+    if (booking.passId) {
+      const rule = await checkMembershipBooking(await Pass.findById(booking.passId), newDate, { excludeBookingId: booking._id });
+      if (!rule.ok) return res.status(400).json({ error: rule.error });
+    }
+
     const newCls = await Class.findOne({ id: newClassId });
-    if (newCls?.cap && (await takenCount(newClassId, newDate, email)) >= newCls.cap)
+    if (!(newCls?.isHybrid && booking.attendance === "online") && newCls?.cap && (await takenCount(newClassId, newDate, email)) >= newCls.cap)
       return res.status(409).json({ error: "That class is full. Please choose another date." });
 
     const oldClassId = booking.classId;
@@ -770,6 +920,8 @@ router.patch("/:id/reschedule-student", async (req, res, next) => {
 
     booking.classId = newClassId;
     booking.date    = newDate;
+    const toCls = await Class.findOne({ id: newClassId }).lean();
+    booking.attendance = toCls?.isHybrid ? (booking.attendance === "online" ? "online" : "studio") : null;
     await booking.save();
 
     sendRescheduleEmail({ email: booking.studentEmail, name: booking.studentName, classId: newClassId, date: newDate, oldClassId, oldDate });

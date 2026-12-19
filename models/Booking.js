@@ -39,6 +39,13 @@ const bookingSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    // Site the student booked from ("iy-sp" | "flourish"); null = unknown (admin, app, older bookings)
+    source: { type: String, default: null },
+    // Hybrid classes: "online" = joining by Zoom, doesn't take a studio space; "studio" or null = in the room
+    attendance: { type: String, enum: ["studio", "online", null], default: null },
+    // Guest brought by a student: the class came off the host's pass (passId); null = not a guest
+    guestOf:     { type: String, lowercase: true, trim: true, default: null }, // host's email
+    guestOfName: { type: String, trim: true, default: null },
     status: {
       type: String,
       enum: ["confirmed", "cancelled", "no-show"],
@@ -57,6 +64,7 @@ const bookingSchema = new mongoose.Schema(
     workshopTitle: { type: String, default: null },
     sessionLabel:  { type: String, default: null },
     sessionTime:   { type: String, default: null },
+    amountPaid:    { type: Number, default: null }, // this booking's share of the payment
     // ── Private booking fields ───────────────────────────────
     time:     { type: String, default: null },
     duration: { type: Number, default: null },
