@@ -5,8 +5,9 @@ const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
 
 // POST /api/payments/intent  — updated to accept amount
 router.post("/intent", async (req, res) => {
-  const { email, amount } = req.body;              // amount in cents
-  if (!amount || amount < 50) return res.status(400).json({ error: "Invalid amount" });
+  const { email } = req.body;
+  const amount = Math.round(Number(req.body.amount)); // whole cents: 18.85 * 100 is 1884.999… in JS
+  if (!Number.isFinite(amount) || amount < 50) return res.status(400).json({ error: "Invalid amount" });
 
   try {
     const customers = await stripe.customers.list({ email, limit: 1 });
