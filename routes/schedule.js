@@ -157,10 +157,22 @@ router.get("/overrides", async (req, res) => {
 
 router.post("/overrides", adminAuth, async (req, res) => {
   try {
-    const { classId, date, venue } = req.body;
-    const override = await Override.findOneAndUpdate(
-      { classId, date }, { classId, date, venue }, { upsert: true, new: true }
+    const { classId, date } = req.body;
+    if (!classId || !date) return res.status(400).json({ error: "classId and date are required" });
+    // Only update the fields sent, so a venue change keeps a substitute teacher and vice versa
+    const set = {};
+    for (const k of ["venue", "teacher"]) {
+      if (k in req.body) set[k] = String(req.body[k] ?? "").trim();
+    }
+    if (!Object.keys(set).length) return res.status(400).json({ error: "venue or teacher is required" });
+    let override = await Override.findOneAndUpdate(
+      { classId, date }, { $set: set }, { upsert: true, new: true }
     );
+    // Nothing left to override → remove the record
+    if (!override.venue && !override.teacher) {
+      await Override.deleteOne({ _id: override._id });
+      override = null;
+    }
     res.json({ override });
   } catch (e) {
     res.status(500).json({ error: e.message });

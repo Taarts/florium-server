@@ -9,6 +9,7 @@ const MembershipRenewal = require("../models/MembershipRenewal");
 const Student   = require("../models/Student");
 const Workshop  = require("../models/Workshop");
 const Teacher   = require("../models/Teacher");
+const Override  = require("../models/Override");
 const adminAuth = require("../middleware/auth");
 const { requireAuth } = require("../middleware/auth");
 const { canAccessClass } = require("../middleware/scope");
@@ -22,6 +23,53 @@ function toLocalDateStr(date) {
     String(date.getMonth() + 1).padStart(2, "0"),
     String(date.getDate()).padStart(2, "0"),
   ].join("-");
+}
+
+// Readable title/teacher for any booking: a class, a private lesson or a workshop session
+const time12 = t => {
+  const m = String(t || "").match(/^(\d{1,2}):?(\d{2})$/);
+  if (!m) return String(t || "");
+  const h = Number(m[1]);
+  return `${h % 12 || 12}:${m[2]} ${h >= 12 ? "pm" : "am"}`;
+};
+// What one booking is worth: actual pass price ÷ classes when the pass records it,
+// otherwise the deployment's list price (config/pricing). Workshops use their stored share.
+const PRICING = require("../config/pricing");
+const MEMBER_VISIT_VALUE = { member2x: 16, memberUnl: 14 }; // same per-visit values as R4 payroll
+function bookingValue(b) {
+  if (b.paymentType === "teacher") return 0;
+  if (String(b.classId).startsWith("ws_")) return Number(b.amountPaid) || 0;
+  const pass = b.passId && typeof b.passId === "object" ? b.passId : null;
+  if (pass?.purchaseStatus === "comp" || /^Credit issued/.test(pass?.notes || "")) return 0;
+  if (pass?.amountPaid != null && pass.classesTotal > 0) return pass.amountPaid / pass.classesTotal;
+  const list = PRICING.passes[b.paymentType];
+  if (list?.display && list.classes) return list.display / list.classes;
+  return MEMBER_VISIT_VALUE[b.paymentType] || 0;
+}
+
+async function bookingLabeler(bookings) {
+  const classes  = await Class.find({}).lean();
+  const classMap = Object.fromEntries(classes.map(c => [c.id, c]));
+  const wsIds    = [...new Set(bookings.map(b => String(b.classId)).filter(id => id.startsWith("ws_")).map(id => id.split("__")[0]))];
+  const wsMap    = Object.fromEntries((wsIds.length ? await Workshop.find({ id: { $in: wsIds } }).lean() : []).map(w => [w.id, w]));
+  return b => {
+    const id  = String(b.classId);
+    const cls = classMap[id];
+    if (cls) return { title: cls.title, teacher: cls.teacher || "—", kind: "class" };
+    if (id.startsWith("private__")) {
+      const t = b.time || id.split("__")[2] || "";
+      const when = [time12(t), b.duration ? `${b.duration} min` : ""].filter(Boolean).join(", ");
+      return { title: `Private lesson${b.sessionLabel ? `: ${b.sessionLabel}` : ""}${when ? ` (${when})` : ""}`, teacher: "—", kind: "private" };
+    }
+    if (id.startsWith("ws_")) {
+      const [wid, di, ...rest] = id.split("__");
+      const w    = wsMap[wid];
+      const sess = (w?.days?.[Number(di)]?.sessions || []).find(x => x.id === rest.join("__"));
+      const name = w?.title || b.workshopTitle || "Workshop";
+      return { title: `${name}${sess?.label ? ` · ${sess.label}` : ""} (workshop)`, teacher: w?.teacher || "—", kind: "workshop" };
+    }
+    return { title: b.workshopTitle || "Deleted class", teacher: "—", kind: "other" };
+  };
 }
 
 function defaultRange(req) {
@@ -50,17 +98,16 @@ const PASS_PRICES = {
   teacher: 0,
 };
 
-// Stripe's 2.9% + $0.30 fee is baked into one-time pass prices already (the
-// customer's charge is grossed up to cover it), but membership subscriptions
-// charge the student the raw list price — so PASS_PRICES for memberships is
-// gross, not what actually lands in the bank. Net it out for reporting.
+// Stripe's 2.9% + $0.30 fee is grossed up into the card charge for passes and
+// memberships alike (memberships charge config/pricing actualCharge). Net the
+// fee off what's actually charged to get what lands in the bank.
 const STRIPE_PCT = 0.029;
 const STRIPE_FIXED = 0.30;
 const netStripeAmount = (gross) => +(gross - (gross * STRIPE_PCT + STRIPE_FIXED)).toFixed(2);
 
 const NET_PASS_PRICES = {
-  member2x: netStripeAmount(PASS_PRICES.member2x),
-  memberUnl: netStripeAmount(PASS_PRICES.memberUnl),
+  member2x: netStripeAmount(PRICING.memberships.member2x.actualCharge),
+  memberUnl: netStripeAmount(PRICING.memberships.memberUnl.actualCharge),
 };
 
 const PASS_LABELS = {
@@ -86,10 +133,8 @@ router.get("/checkin", adminAuth, async (req, res) => {
     const query = { date: { $gte: from, $lte: to }, status: "confirmed" };
     if (req.query.classId) query.classId = req.query.classId;
 
-    const classes  = await Class.find({});
-    const classMap = Object.fromEntries(classes.map(c => [c.id, c]));
-
-    const bookings = await Booking.find(query);
+    const bookings = await Booking.find(query).lean();
+    const label    = await bookingLabeler(bookings);
 
     // Filter by teacher if requested
     const teacherFilter = req.query.teacher;
@@ -97,27 +142,31 @@ router.get("/checkin", adminAuth, async (req, res) => {
     // Group by classId + date
     const groups = {};
     for (const b of bookings) {
-      const cls = classMap[b.classId];
-      if (teacherFilter && cls?.teacher !== teacherFilter) continue;
+      const l = label(b);
+      if (teacherFilter && l.teacher !== teacherFilter) continue;
       const key = `${b.classId}__${b.date}`;
       if (!groups[key]) {
         groups[key] = {
           classId:   b.classId,
           date:      b.date,
-          title:     cls?.title   ?? b.classId,
-          teacher:   cls?.teacher ?? "Unknown",
+          title:     l.title,
+          teacher:   l.teacher,
+          kind:      l.kind,
+          students:  [],
           booked:    0,
           checkedIn: 0,
           noShow:    0,
         };
       }
+      groups[key].students.push(b.studentName);
       groups[key].booked++;
       if (b.checkedIn) groups[key].checkedIn++;
     }
 
     // Compute no-shows and check-in rate
-    const result = Object.values(groups).map(g => ({
+    const result = Object.values(groups).map(({ students, ...g }) => ({
       ...g,
+      title:       g.kind === "private" ? `${g.title} — ${students.join(", ")}` : g.title,
       noShow:      g.booked - g.checkedIn,
       checkinRate: g.booked > 0 ? Math.round((g.checkedIn / g.booked) * 100) : 0,
     })).sort((a, b) => a.date.localeCompare(b.date));
@@ -307,10 +356,19 @@ router.get("/payroll", adminAuth, async (req, res) => {
       occurrences[key].breakdown[b.paymentType] = (occurrences[key].breakdown[b.paymentType] || 0) + 1;
     }
 
+    // Substitute teachers: a one-date Override with a teacher replaces the class's teacher for that date
+    // The admin calendar saves overrides under the Class _id; bookings use Class.id — accept both
+    const classIdFor = Object.fromEntries(classDefs.flatMap(c => [[c.id, c.id], [String(c._id), c.id]]));
+    const subOverrides = await Override.find({
+      classId: { $in: Object.keys(classIdFor) }, date: { $gte: from, $lte: to }, teacher: { $nin: [null, ""] },
+    }).lean();
+    const subTeacherFor = Object.fromEntries(subOverrides.map(o => [classIdFor[o.classId] + "__" + o.date, o.teacher]));
+
     const byTeacher = {};
     for (const occ of Object.values(occurrences)) {
       const def = classMap[occ.classId];
-      const teacher = def?.teacher || "Unknown";
+      const subTeacher = subTeacherFor[occ.classId + "__" + occ.date] || "";
+      const teacher = subTeacher || def?.teacher || "Unknown";
       const title = def?.title || occ.classId;
       // Per-class rate wins if set; otherwise fall back to the teacher's default pay rate.
       const rate = def?.ratePerStudent || lookupTeacherRate(teacher);
@@ -324,6 +382,7 @@ router.get("/payroll", adminAuth, async (req, res) => {
         ratePerStudent: rate, ceiling,
         grossRevenue: gross, teacherPay, studioTake: gross - teacherPay,
         breakdown: occ.breakdown,
+        subFor: subTeacher ? (def?.teacher || "") : "",
       });
     }
     for (const rows of Object.values(byTeacher)) rows.sort((a, b) => a.date.localeCompare(b.date));
@@ -434,6 +493,7 @@ router.get("/monthly-revenue", adminAuth, async (req, res) => {
       active:    true,
       // renewalDate this month but after today
       expiresAt: { $gte: today, $lte: monthEnd },
+      studentEmail: { $nin: INTERNAL_EMAILS },
     });
 
     const projectedSummary = {};
@@ -476,55 +536,122 @@ router.get("/workshop-revenue", adminAuth, async (req, res) => {
   try {
     const { from, to } = defaultRange(req);
 
-    const bookings = await Booking.find({
+    const inRange = await Booking.find({
       date:    { $gte: from, $lte: to },
       status:  "confirmed",
       classId: { $regex: /^ws_/ },
-    });
+    }).lean();
 
-    // Group by workshopId (classId prefix ws_)
+    const wsIds  = [...new Set(inRange.map(b => b.classId.split("__")[0]))];
+    const defs   = await Workshop.find({ id: { $in: wsIds } }).lean();
+    const defMap = Object.fromEntries(defs.map(w => [w.id, w]));
+
+    // classId = <workshopId>__<dayIndex>__<sessionId>
+    const resolveSession = classId => {
+      const parts = classId.split("__");
+      const def   = defMap[parts[0]];
+      if (!def) return null;
+      const di  = Number(parts[1]);
+      const sid = parts.slice(2).join("__");
+      const day = (def.days || [])[di];
+      let sess  = day && (day.sessions || []).find(x => x.id === sid);
+      let date  = day?.date;
+      if (!sess) for (const d of def.days || []) {
+        const hit = (d.sessions || []).find(x => x.id === sid);
+        if (hit) { sess = hit; date = d.date; break; }
+      }
+      return sess ? { ...sess, date, price: Number(sess.price) || 0 } : null;
+    };
+
+    // One Stripe payment can cover several sessions (incl. ones outside the range):
+    // price the whole purchase the way POST /bookings/workshop does, then split it.
+    const payIds = [...new Set(inRange.filter(b => b.stripePaymentId && b.amountPaid == null).map(b => b.stripePaymentId))];
+    const groupBookings = payIds.length
+      ? await Booking.find({ stripePaymentId: { $in: payIds }, classId: { $regex: /^ws_/ } }).lean()
+      : [];
+    const groups = {};
+    for (const b of groupBookings) (groups[b.stripePaymentId] ||= []).push(b);
+    const shareById = {};
+    for (const list of Object.values(groups)) {
+      const def    = defMap[list[0].classId.split("__")[0]];
+      const prices = list.map(b => resolveSession(b.classId)?.price || 0);
+      const sum    = prices.reduce((a, n) => a + n, 0);
+      const total  = (def?.days || []).reduce((n, d) => n + (d.sessions || []).length, 0);
+      const full   = Number(def?.pricing?.fullWorkshop) || 0;
+      const paid   = list.length === total && full > 0 ? Math.min(full, sum > 0 ? sum : full) : sum;
+      list.forEach((b, i) => {
+        shareById[String(b._id)] = sum > 0 ? paid * prices[i] / sum : paid / list.length;
+      });
+    }
+    const revenueOf = b => {
+      if (b.amountPaid != null) return Number(b.amountPaid) || 0;
+      if (!b.stripePaymentId || b.paymentType === "teacher") return 0;
+      return shareById[String(b._id)] || 0;
+    };
+
     const workshops = {};
-    for (const b of bookings) {
-      // classId format: workshopId__sessionId
-      const workshopId = b.classId.includes("__")
-        ? b.classId.split("__")[0]
-        : b.classId;
-
-      if (!workshops[workshopId]) {
-        workshops[workshopId] = {
-          workshopId,
-          title:    b.workshopTitle ?? workshopId,
-          sessions: {},
-          bookings: 0,
-          revenue:  0,
-        };
-      }
-
-      const w = workshops[workshopId];
-      w.bookings++;
-
-      // Group by session
-      const sessionKey = b.sessionLabel ?? b.classId;
-      if (!w.sessions[sessionKey]) {
-        w.sessions[sessionKey] = {
-          label:    b.sessionLabel ?? sessionKey,
-          time:     b.sessionTime  ?? "—",
-          bookings: 0,
-        };
-      }
-      w.sessions[sessionKey].bookings++;
+    for (const b of inRange) {
+      const wid = b.classId.split("__")[0];
+      const def = defMap[wid];
+      const w   = workshops[wid] ||= {
+        workshopId:   wid,
+        title:        def?.title || b.workshopTitle || "Deleted workshop",
+        teacher:      def?.teacher || "",
+        teacherSplit: def?.teacherSplit ?? 50,
+        sessions:     {},
+        emails:       new Set(),
+      };
+      const sess = resolveSession(b.classId);
+      const s    = w.sessions[b.classId] ||= {
+        date:  sess?.date || b.date,
+        label: sess?.label || "Session",
+        time:  sess?.time || "",
+        bookings: 0, paid: 0, comp: 0, revenue: 0,
+      };
+      const rev = revenueOf(b);
+      s.bookings++;
+      rev > 0 ? s.paid++ : s.comp++;
+      s.revenue += rev;
+      w.emails.add(b.studentEmail);
     }
 
-    // Convert sessions map to array
-    const result = Object.values(workshops).map(w => ({
-      ...w,
-      sessions: Object.values(w.sessions),
-    }));
+    const toMin = t => {
+      const m = String(t || "").match(/(\d{1,2}):?(\d{2})?\s*([ap])?/i);
+      if (!m) return 0;
+      let h = Number(m[1]) % 12;
+      if (m[3] && m[3].toLowerCase() === "p") h += 12;
+      if (!m[3] && Number(m[1]) >= 12) h = Number(m[1]);
+      return h * 60 + Number(m[2] || 0);
+    };
+    const r2 = n => Math.round(n * 100) / 100;
 
-    const grandTotal = result.reduce((s, w) => s + w.revenue, 0);
+    const result = Object.values(workshops).map(w => {
+      const sessions = Object.values(w.sessions)
+        .map(s => ({ ...s, revenue: r2(s.revenue) }))
+        .sort((a, b) => a.date.localeCompare(b.date) || toMin(a.time) - toMin(b.time));
+      const revenue    = r2(sessions.reduce((a, s) => a + s.revenue, 0));
+      const teacherPay = r2(revenue * w.teacherSplit / 100);
+      return {
+        workshopId: w.workshopId, title: w.title, teacher: w.teacher, teacherSplit: w.teacherSplit,
+        firstDate: sessions[0]?.date, lastDate: sessions[sessions.length - 1]?.date,
+        participants: w.emails.size,
+        bookings:     sessions.reduce((a, s) => a + s.bookings, 0),
+        revenue, teacherPay, studioTake: r2(revenue - teacherPay),
+        sessions,
+      };
+    }).sort((a, b) => (a.firstDate || "").localeCompare(b.firstDate || ""));
+
+    const grandTotal = result.reduce((t, w) => ({
+      bookings:     t.bookings + w.bookings,
+      participants: t.participants + w.participants,
+      revenue:      r2(t.revenue + w.revenue),
+      teacherPay:   r2(t.teacherPay + w.teacherPay),
+      studioTake:   r2(t.studioTake + w.studioTake),
+    }), { bookings: 0, participants: 0, revenue: 0, teacherPay: 0, studioTake: 0 });
 
     res.json({ from, to, workshops: result, grandTotal });
   } catch (err) {
+    console.error("GET /api/reports/workshop-revenue error:", err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -649,27 +776,35 @@ router.get("/attendance", adminAuth, async (req, res) => {
     const from = req.query.from ?? toLocalDateStr(defaultFrom);
     const to   = req.query.to   ?? toLocalDateStr(today);
 
-    const classes  = await Class.find({});
-    const classMap = Object.fromEntries(classes.map(c => [c.id, c]));
-    const bookings = await Booking.find({ date: { $gte: from, $lte: to } });
+    const bookings = await Booking.find({ date: { $gte: from, $lte: to } })
+      .populate("passId", "amountPaid classesTotal purchaseStatus notes").lean();
+    const label    = await bookingLabeler(bookings);
 
     const groups = {};
     bookings.forEach(b => {
       const key = `${b.classId}__${b.date}`;
       if (!groups[key]) {
-        const cls = classMap[b.classId];
+        const l = label(b);
         groups[key] = {
           classId: b.classId, date: b.date,
-          teacher: cls?.teacher ?? "Unknown",
-          title:   cls?.title   ?? b.classId,
-          confirmed: 0, cancelled: 0,
+          teacher: l.kind === "private" ? "Private lessons" : l.teacher,
+          title:   l.kind === "private" ? `${l.title} — ${b.studentName}` : l.title,
+          confirmed: 0, attended: 0, cancelled: 0, revenue: 0,
         };
       }
-      if (b.status === "confirmed") groups[key].confirmed++;
-      if (b.status === "cancelled") groups[key].cancelled++;
+      const g = groups[key];
+      if (b.status === "confirmed") {
+        g.confirmed++;
+        if (b.checkedIn) g.attended++;
+        g.revenue += bookingValue(b);
+      }
+      if (b.status === "cancelled") g.cancelled++;
     });
 
-    res.json({ from, to, classes: Object.values(groups) });
+    const classes = Object.values(groups)
+      .map(g => ({ ...g, revenue: Math.round(g.revenue * 100) / 100 }))
+      .sort((a, b) => a.date.localeCompare(b.date));
+    res.json({ from, to, classes });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

@@ -189,7 +189,7 @@ async function handleVideoRentalCompleted(session) {
     console.log(`✓ Coupon ${session.metadata.couponCode} redeemed on video rental`);
   }
 
-  const playbackUrl = bunnyService.getPlaybackUrl(video.bunnyVideoId);
+  const playbackUrl = bunnyService.getPlaybackUrl(video.bunnyVideoId, 48 * 3600);
   await sendVideoLinkEmail(cleanEmail, video.title, playbackUrl);
 
   console.log(`✓ Video rental created + email sent for ${cleanEmail} — video ${videoId}, expires ${expiresAt.toISOString()}`);

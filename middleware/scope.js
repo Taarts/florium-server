@@ -23,7 +23,19 @@ async function scopedClassIds(user) {
 
 async function canAccessClass(user, classId) {
   const ids = await scopedClassIds(user);
-  return ids === null || (Boolean(classId) && ids.includes(classId));
+  if (ids === null) return true;
+  if (!classId) return false;
+  // Workshop sessions (ws_<id>__<day>__<session>): the workshop's teacher has access
+  if (String(classId).startsWith("ws_")) {
+    const name = (await teacherRecord(user))?.name?.trim();
+    if (!name) return false;
+    const Workshop = require("../models/Workshop");
+    return Boolean(await Workshop.exists({
+      id: String(classId).split("__")[0],
+      teacher: new RegExp(`^\\s*${esc(name)}\\s*$`, "i"),
+    }));
+  }
+  return ids.includes(classId);
 }
 
 async function scopedStudentEmails(user) {

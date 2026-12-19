@@ -57,7 +57,7 @@ app.use(cors({
 // express.raw({ type: 'application/json' }) middleware on the route.
 app.use("/api/stripe", stripeWebhookRouter);
 
-app.use(express.json());
+app.use(express.json({ limit: "1mb" }));
 
 // ── Routes ─────────────────────────────────────────────────
 app.use("/api/students",  studentRoutes);
@@ -82,8 +82,8 @@ app.use("/api/videos", videosRouter);
 app.use("/api/venues",   venuesRouter);
 app.use("/api/blocks",   require("./routes/blocks"));
 app.use("/api/newsletter", require("./routes/newsletter"));
-app.use("/api/social",     require("./routes/social")(require("./middleware/auth").adminAuth));
 app.use("/api/signatures", require("./routes/signatures"));
+app.use("/api/social",     require("./routes/social")(require("./middleware/auth").adminAuth));
 app.use("/api/forms", require("./routes/forms"));
 app.use("/api/membership-agreement", membershipAgreementRouter);
 // DEMO_MODE: the public demo logins can't be changed or added to

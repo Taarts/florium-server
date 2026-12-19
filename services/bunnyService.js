@@ -52,9 +52,14 @@ async function deleteVideo(bunnyVideoId) {
   });
 }
 
-function getPlaybackUrl(bunnyVideoId) {
+function getPlaybackUrl(bunnyVideoId, ttlSeconds = 4 * 3600) {
   assertConfigured();
-  return `https://player.mediadelivery.net/play/${LIBRARY_ID}/${bunnyVideoId}`;
+  const base = `https://player.mediadelivery.net/play/${LIBRARY_ID}/${bunnyVideoId}`;
+  const key = process.env.BUNNY_TOKEN_KEY;
+  if (!key) return base;
+  const expires = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const token = crypto.createHash('sha256').update(key + bunnyVideoId + expires).digest('hex');
+  return `${base}?token=${token}&expires=${expires}`;
 }
 
 function getThumbnailUrl(bunnyVideoId) {

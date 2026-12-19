@@ -9,20 +9,47 @@ const rateLimit = require("express-rate-limit");
 
 const FormSubmission = require("../models/FormSubmission");
 const { sendFormSubmissionEmails } = require("../email");
+const { generateFormPdf } = require("../utils/formPdf");
 const adminAuth = require("../middleware/auth");
 
 // Server-side whitelist. Titles are used in emails and the Sheets tab name.
 // Keep slugs in sync with iy-sp-react/src/pages/forms/formSchemas.js.
+// `pdf` = attach a signed PDF record to the studio email; `text` holds the
+// full legal wording per answer id (the form shows it as help text).
 const FORMS = {
   intake:         { title: "Yoga Therapy Intake Form", emailRequired: true },
   "pre-session":  { title: "Pre-Session Form",         emailRequired: true },
   "post-session": { title: "Post-Session Form",        emailRequired: true },
+  "therapy-intensive-consent": {
+    title: "Case Study Consent",
+    emailRequired: true,
+    pdf: {
+      subtitle: "Therapy Intensive 2026",
+      intro:
+        "Please fill out this form to indicate your preference for allowing us to store your case study in our archive. " +
+        "Your information will not be available to the public. With approval from Tricia Amheiser, select certified Iyengar Yoga teachers (CIYTs) " +
+        "will be given limited permission to view your case study for educational purposes. No CIYTs will be given permission to download any case study.",
+      text: {
+        consent:
+          "I consent to release my information as written in the case study. I understand this includes medical information gathered in the " +
+          "pre-therapy intake survey, photos of me taken in therapy sessions, and notes and observations made by my teacher(s) during therapy sessions. " +
+          "I understand that only select CIYTs will view my case study for educational purposes, and only with permission from Tricia Amheiser. " +
+          "I consent to release this information in perpetuity.",
+        censorship:
+          "If you answered Yes to the above question, please indicate whether you would prefer to have censorship of your identifying information. " +
+          "(More than one may be selected.)",
+      },
+    },
+  },
   celebration:    { title: "Opening Celebration RSVP", emailRequired: false },
 };
 
 const MAX_ANSWERS   = 150;
 const MAX_TEXT      = 5000;
+const MAX_SIG       = 500000; // drawn signature PNG data URL
 const EMAIL_RE      = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const SIG_RE        = /^data:image\/png;base64,[A-Za-z0-9+/=]+$/;
+const SIG_LABEL     = "Signed (see attachment)";
 
 const submitLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -32,7 +59,9 @@ const submitLimiter = rateLimit({
   message: { error: "Too many submissions — please try again later." },
 });
 
-const clip = (v) => (typeof v === "string" ? v.slice(0, MAX_TEXT) : v);
+const clip  = (v) => (typeof v === "string" ? v.slice(0, MAX_TEXT) : v);
+const isSig = (v) => typeof v === "string" && v.length <= MAX_SIG && SIG_RE.test(v);
+const fileSafe = (v) => String(v).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "submission";
 
 // Accept only the shapes the form renderer produces; drop anything else.
 function cleanAnswers(raw) {
@@ -40,7 +69,7 @@ function cleanAnswers(raw) {
   return raw.slice(0, MAX_ANSWERS).flatMap((x) => {
     if (!x || typeof x.id !== "string" || typeof x.q !== "string") return [];
     let a = x.a;
-    if (typeof a === "string") a = clip(a.trim());
+    if (typeof a === "string") a = isSig(a.trim()) ? a.trim() : clip(a.trim());
     else if (Array.isArray(a)) a = a.filter((v) => typeof v === "string").map(clip).slice(0, 100);
     else if (a && typeof a === "object") {
       a = Object.fromEntries(Object.entries(a).filter(([, v]) => typeof v === "string").slice(0, 50).map(([k, v]) => [clip(k), clip(v)]));
@@ -51,6 +80,7 @@ function cleanAnswers(raw) {
 
 // Plain-text value for Sheets / email rows.
 function flatten(a) {
+  if (isSig(a)) return SIG_LABEL;
   if (Array.isArray(a)) return a.join(", ");
   if (a && typeof a === "object") return Object.entries(a).map(([k, v]) => `${k}: ${v}`).join("; ");
   return a ?? "";
@@ -70,12 +100,29 @@ async function appendToSheet(payload) {
   if (!out || out.ok !== true) throw new Error(`Sheets webhook rejected: ${out ? out.error : "non-JSON response (check the deployment URL / access = Anyone)"}`);
 }
 
+// Signed PDF when the form defines one; otherwise (or if the PDF fails) raw signature PNGs.
+async function buildAttachments({ slug, def, name, email, ip, submittedAt, answers }) {
+  if (def.pdf) {
+    try {
+      const buf = await generateFormPdf({ ...def.pdf, title: def.title, name, email, ip, submittedAt, answers });
+      const day = submittedAt.toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+      return [{ name: `${slug}_${day}_${fileSafe(name)}.pdf`, content: buf.toString("base64") }];
+    } catch (err) {
+      console.error(`[forms/${slug}] PDF error:`, err.message);
+    }
+  }
+  return answers
+    .filter(({ a }) => isSig(a))
+    .map(({ id, a }) => ({ name: `${slug}-${id}.png`, content: a.split(",")[1] }));
+}
+
 /* ─────────────────────────────────────────
    POST /api/forms/:slug/submit
    Body: { name, email, answers: [{ id, q, a }] }
 ───────────────────────────────────────── */
 router.post("/:slug/submit", submitLimiter, async (req, res) => {
-  const def = FORMS[req.params.slug];
+  const slug = req.params.slug;
+  const def = FORMS[slug];
   if (!def) return res.status(404).json({ error: "Unknown form." });
 
   try {
@@ -89,7 +136,7 @@ router.post("/:slug/submit", submitLimiter, async (req, res) => {
     if (!answers) return res.status(400).json({ error: "Missing answers." });
 
     const doc = await FormSubmission.create({
-      form: req.params.slug, name, email: email || undefined, answers, ip: req.ip,
+      form: slug, name, email: email || undefined, answers, ip: req.ip,
     });
 
     res.status(201).json({ ok: true });
@@ -98,13 +145,14 @@ router.post("/:slug/submit", submitLimiter, async (req, res) => {
     const rows = answers.map(({ q, a }) => ({ q, a: flatten(a) }));
     const timestamp = doc.submittedAt.toLocaleString("en-US", { timeZone: "America/New_York" });
 
-    appendToSheet({ formType: req.params.slug, formTitle: def.title, timestamp, name, email, answers: rows })
-      .catch((err) => console.error(`[forms/${req.params.slug}] Sheets error:`, err.message));
+    appendToSheet({ formType: slug, formTitle: def.title, timestamp, name, email, answers: rows })
+      .catch((err) => console.error(`[forms/${slug}] Sheets error:`, err.message));
 
-    sendFormSubmissionEmails({ formTitle: def.title, name, email, rows, submittedAt: doc.submittedAt })
-      .catch((err) => console.error(`[forms/${req.params.slug}] Email error:`, err.message));
+    buildAttachments({ slug, def, name, email, ip: req.ip, submittedAt: doc.submittedAt, answers })
+      .then((attachments) => sendFormSubmissionEmails({ formTitle: def.title, name, email, rows, submittedAt: doc.submittedAt, attachments }))
+      .catch((err) => console.error(`[forms/${slug}] Email error:`, err.message));
   } catch (err) {
-    console.error(`[forms/${req.params.slug}]`, err);
+    console.error(`[forms/${slug}]`, err);
     if (!res.headersSent) res.status(500).json({ error: "Server error — please try again." });
   }
 });

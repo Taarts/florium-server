@@ -26,6 +26,7 @@ const studentSchema = new mongoose.Schema(
     acuityClientId: { type: Number },
     emailUnsubscribed:   { type: Boolean, default: false },
     emailUnsubscribedAt: { type: Date, default: null },
+    firstClassFollowUpSentAt: { type: Date, default: null }, // welcome note a couple of days after their first class
   },
   { timestamps: true }
 );

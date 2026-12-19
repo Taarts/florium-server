@@ -5,6 +5,17 @@ const Class   = require("./models/Class");
 const Settings = require("./models/Settings");
 const Teacher  = require("./models/Teacher");
 const Cancellation = require("./models/Cancellation");
+const Override = require("./models/Override");
+
+// A one-date Override with a teacher (substitute) replaces the class's teacher for that date.
+// Web saves overrides under the Class _id; accept Class.id too.
+async function withSubTeacher(cls, date) {
+  const obj = cls.toObject();
+  const ov = await Override.findOne(
+    { classId: { $in: [cls.id, String(cls._id)] }, date, teacher: { $nin: [null, ""] } }
+  ).lean();
+  return ov ? { ...obj, teacher: ov.teacher, subFor: obj.teacher } : obj;
+}
 const { sendAdminDigest } = require("./email");
 
 // Tracks which class+date combos have already had a digest sent this cycle.
@@ -93,10 +104,11 @@ cron.schedule("* * * * *", async () => {
         paymentType:  b.paymentType,
       }));
 
-     for (const email of await digestRecipients(cls, settings)) {
+      const clsForDate = await withSubTeacher(cls, today);
+      for (const email of await digestRecipients(clsForDate, settings)) {
         await sendAdminDigest({
           adminEmail: email,
-          cls:        cls.toObject(),
+          cls:        clsForDate,
           date:       today,
           students,
           type:       "preclass",
@@ -147,8 +159,9 @@ cron.schedule("0 20 * * *", async () => {
       const bookings = await Booking.find({ classId: cls.id, date: dateStr, status: "confirmed" });
       const students = bookings.map(b => ({ studentName: b.studentName, studentEmail: b.studentEmail, paymentType: b.paymentType }));
 
-      for (const email of await digestRecipients(cls, settings)) {
-        await sendAdminDigest({ adminEmail: email, cls: cls.toObject(), date: dateStr, students, type: "evening" });
+      const clsForDate = await withSubTeacher(cls, dateStr);
+      for (const email of await digestRecipients(clsForDate, settings)) {
+        await sendAdminDigest({ adminEmail: email, cls: clsForDate, date: dateStr, students, type: "evening" });
       }
       console.log(`✓ Evening digest sent for ${cls.id} on ${dateStr} (${students.length} students)`);
     }
@@ -255,6 +268,20 @@ cron.schedule("0 9 * * *", async () => {
     }
   } catch (err) {
     console.error("✗ Pass reminder check error:", err.message);
+  }
+},
+{ scheduled: true, timezone: "America/New_York" });
+
+// ── 10am first-class follow-up ──────────────────────────
+// Students whose first class was FIRST_CLASS_FOLLOWUP_DAYS ago (default 2) get a personal
+// welcome + feedback ask, branded for the site they booked from. Off: FIRST_CLASS_FOLLOWUP=off
+cron.schedule("0 10 * * *", async () => {
+  if (process.env.FIRST_CLASS_FOLLOWUP === "off") return;
+  try {
+    const { sendFirstClassFollowUps } = require("./services/firstClassFollowUp");
+    await sendFirstClassFollowUps();
+  } catch (err) {
+    console.error("✗ First-class follow-up error:", err.message);
   }
 },
 { scheduled: true, timezone: "America/New_York" });

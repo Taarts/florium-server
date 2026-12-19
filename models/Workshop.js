@@ -25,6 +25,8 @@ const workshopSchema = new mongoose.Schema({
     perSession:   { type: Number, default: 0 },
     fullDay:      { type: Number, default: 0 },
     fullWorkshop: { type: Number, default: 0 },
+    earlyBird:      { type: Number, default: 0 },
+    earlyBirdUntil: { type: String, default: "" },
   },
 }, { timestamps: true });
 

@@ -228,7 +228,7 @@ router.post('/:id/send', adminAuth, async (req, res) => {
     const video = await Video.findById(req.params.id);
     if (!video) return res.status(404).json({ error: 'Video not found' });
 
-    const playbackUrl = bunnyService.getPlaybackUrl(video.bunnyVideoId);
+    const playbackUrl = bunnyService.getPlaybackUrl(video.bunnyVideoId, 48 * 3600);
 
     const results = await Promise.allSettled(
       emails.map((email) => sendVideoLinkEmail(email, video.title, playbackUrl))
@@ -317,7 +317,7 @@ router.post('/:id/rent', async (req, res) => {
         couponCode: coupon.code,
       });
 
-      const url = bunnyService.getPlaybackUrl(video.bunnyVideoId);
+      const url = bunnyService.getPlaybackUrl(video.bunnyVideoId, RENTAL_WINDOW_HOURS * 3600);
       try {
         const { sendVideoLinkEmail } = require('../email');
         await sendVideoLinkEmail(cleanEmail, video.title, url);
